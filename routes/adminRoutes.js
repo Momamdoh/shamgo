@@ -1,6 +1,7 @@
 const router = require("express").Router();
 const admin = require("../middlewares/dashboardAdmin");
 router.use(admin);
+const Audit = require("../models/AdminAuditLog");
 router.use((req,res,next)=>{res.set("Cache-Control","no-store");next();});
 const { Driver } = require("../models/Driver");
 const { Order } = require("../models/Order");
@@ -26,16 +27,70 @@ sections.set("activeTrips", {...sections.get("trips"), filter: () => ({status: {
 sections.set("pendingOrders", {...sections.get("orders"), filter: () => ({status: "pending"})});
 sections.set("activeDriverSubscriptions", {...sections.get("driver-subscriptions"), filter: () => ({isSubscriptionActive: true, subscriptionExpiresAt: {$gt: new Date()}})});
 sections.set("activeTraderSubscriptions", {...sections.get("trader-subscriptions"), filter: () => ({isSubscriptionActive: true, subscriptionExpiresAt: {$gt: new Date()}})});
-router.get("/dashboard", async (req,res,next)=>{
-  try {
-    const keys = ["users","drivers","traders","trips","products","wallets","transactions","orders"];
-    const counts = await Promise.all(keys.map(k=>sections.get(k).model.countDocuments()));
-    const [pendingDrivers,pendingTraders,activeTrips,pendingOrders,activeDriverSubscriptions,activeTraderSubscriptions] = await Promise.all([
-      Driver.countDocuments({adminApprovalStatus:"pending",isVerified:true}), Trader.countDocuments({adminApprovalStatus:"pending",isVerified:true}), Trip.countDocuments({status:{$in:["accepted","started"]}}), Order.countDocuments({status:"pending"}), Driver.countDocuments({isSubscriptionActive:true,subscriptionExpiresAt:{$gt:new Date()}}), Trader.countDocuments({isSubscriptionActive:true,subscriptionExpiresAt:{$gt:new Date()}})
-    ]);
-    res.json({status:"success",stats:{...Object.fromEntries(keys.map((k,i)=>[k,counts[i]])),pendingDrivers,pendingTraders,activeTrips,pendingOrders,activeDriverSubscriptions,activeTraderSubscriptions}});
-  } catch(e){next(e);}
+const activeOrderStates = ["pending", "accepted", "shipped", "out_for_delivery"];
+sections.set("currentOrders", {model:Order, fields:"user phone address status createdAt", filter:()=>({status:{$in:activeOrderStates}})});
+sections.set("ownDrivers", {model:Driver, fields:"firstname lastname email phone image adminApprovalStatus createdAt", filter:req=>({registeredByStaff:req.adminActor.id})});
+sections.set("ownTraders", {model:Trader, fields:"name institutionName email phone image adminApprovalStatus createdAt", filter:req=>({registeredByStaff:req.adminActor.id})});
+const finance = new Set(["wallets","transactions","driver-subscriptions","trader-subscriptions","activeDriverSubscriptions","activeTraderSubscriptions"]);
+function canRead(role,key){
+ if(role==='owner'||role==='executive') return !['ownDrivers','ownTraders','currentOrders'].includes(key);
+ if(role==='accountant') return finance.has(key);
+ if(role==='customer_service') return key==='currentOrders';
+ if(role==='field_agent') return ['ownDrivers','ownTraders'].includes(key);
+ return false;
+}
+router.get('/me',(req,res)=>res.json({status:'success',actor:req.adminActor}));
+router.get('/dashboard',async(req,res,next)=>{
+ try {
+  const role=req.adminActor.role; const stats={};
+  const keys=[...sections.keys()].filter(k=>canRead(role,k));
+  await Promise.all(keys.map(async k=>{const s=sections.get(k);stats[k]=await s.model.countDocuments(s.filter?s.filter(req):{});}));
+  if(admin.has(role,'review')) {
+   stats.pendingDrivers=await Driver.countDocuments({adminApprovalStatus:'pending',isVerified:true});
+   stats.pendingTraders=await Trader.countDocuments({adminApprovalStatus:'pending',isVerified:true});
+  }
+  if(role==='owner') {stats.manageOrders=stats.orders;stats.staff=await User.countDocuments({isAdmin:true,adminRole:{$ne:null},adminEnabled:{$ne:false}});stats.audit=await Audit.countDocuments();}
+  if(role==='executive') stats.manageOrders=stats.orders;
+  res.json({status:'success',stats,role,allowedSections:Object.keys(stats)});
+ }catch(e){next(e);}
 });
+const owner=(req,res,next)=>req.adminActor.role==='owner'?next():res.status(403).json({status:'fail',message:'Permission denied'});
+const staffFields='_id fname lname email adminRole adminEnabled';
+router.get('/staff',owner,async(req,res,next)=>{try{const records=await User.find({isAdmin:true,adminRole:{$ne:null},_id:{$ne:req.adminActor.id}}).select(staffFields).sort({fname:1}).lean();res.json({status:'success',records});}catch(e){next(e);}});
+router.post('/staff',owner,async(req,res,next)=>{try{
+ const {email,role,createAccount,fname,lname,gender,password}=req.body||{};
+ if(typeof email!=='string'||require('joi').string().email().max(100).validate(email.trim()).error||!Object.hasOwn(admin.roles,role))return res.status(400).json({status:'fail',message:'Invalid email or role'});
+ const address=email.trim().toLowerCase();
+ if(address==='admin@gmail.com')return res.status(403).json({status:'fail',message:'Owner account is protected'});
+ const user=await User.findOne({email: new RegExp('^'+address.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'$','i')}).select(staffFields+' isAdmin');
+ if(user && String(user._id)===req.adminActor.id)return res.status(403).json({status:'fail',message:'Owner account is protected'});
+ if(createAccount===true){
+   if(user)return res.status(409).json({status:'fail',message:'Email already exists; use assign existing account'});
+   if(typeof fname!=='string'||typeof lname!=='string'||fname.trim().length<2||lname.trim().length<2||fname.trim().length>100||lname.trim().length>100||!['male','female'].includes(gender)||typeof password!=='string'||password.length<12||Buffer.byteLength(password)>72||password!==password.trim())return res.status(400).json({status:'fail',message:'Enter name, gender and a password of at least 12 characters (max 72 bytes)'});
+   const hash=await require('bcrypt').hash(password,12);
+   await User.create({email:address,fname:fname.trim(),lname:lname.trim(),gender,password:hash,isAdmin:true,adminRole:role,adminEnabled:true,isVerified:false});
+   return res.status(201).json({status:'success',message:'Employee account created'});
+ }
+ if(!user)return res.status(404).json({status:'fail',message:'Account not found; use create new account'});
+ if(user.isAdmin&&!user.adminRole)return res.status(409).json({status:'fail',message:'Resolve existing legacy admin manually'});
+ user.isAdmin=true;user.adminRole=role;user.adminEnabled=true;await user.save();
+ res.json({status:'success',message:'Employee access assigned'});
+}catch(e){if(e.code===11000)return res.status(409).json({status:'fail',message:'Email already exists'});next(e);}});
+router.delete('/staff/:id',owner,async(req,res,next)=>{try{
+ if(!/^[a-f0-9]{24}$/i.test(req.params.id)||req.params.id===req.adminActor.id)return res.status(400).json({status:'fail',message:'Invalid employee'});
+ const found=await User.findOneAndUpdate({_id:req.params.id,isAdmin:true,adminRole:{$ne:null}},{$set:{adminEnabled:false}},{new:true});
+ if(!found)return res.status(404).json({status:'fail',message:'Employee not found'});
+ res.json({status:'success',message:'Employee access revoked'});
+}catch(e){next(e);}});
+router.get('/audit',owner,async(req,res,next)=>{try{const page=Math.max(1,Math.min(100000,parseInt(req.query.page,10)||1));const records=await Audit.find().sort({_id:-1}).skip((page-1)*30).limit(30).lean();res.json({status:'success',records,page,total:await Audit.countDocuments()});}catch(e){next(e);}});
+router.patch('/customer-orders/:id/cancel',async(req,res,next)=>{try{
+ if(!admin.has(req.adminActor.role,'customerCancel'))return res.status(403).json({status:'fail',message:'Permission denied'});
+ if(!/^[a-f0-9]{24}$/i.test(req.params.id)||req.body?.customerRequested!==true)return res.status(400).json({status:'fail',message:'Customer request confirmation required'});
+ // Paid orders must be handled through the existing refund workflow, not a blind status change.
+ const order=await Order.findOneAndUpdate({_id:req.params.id,status:{$in:activeOrderStates},paymentMethod:'cash_on_delivery',paymentStatus:'pending'},{$set:{status:'cancelled'}},{new:true}).select('_id status');
+ if(!order)return res.status(409).json({status:'fail',message:'Only unpaid cash orders can be cancelled here; other orders require refund review'});
+ res.json({status:'success',record:order});
+}catch(e){next(e);}});
 function queryRecords(section, filter, page, limit) {
   const query = section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit);
   for (const [field, model, select] of [
@@ -52,10 +107,11 @@ async function readRecords(req,res,next){
   if (!input || typeof input !== "object") return res.status(400).json({status:"fail",message:"Missing search parameters"});
   const section=sections.get(req.params.section);
   if(!section)return res.status(404).json({status:"fail",message:"Unknown section"});
+  if(!canRead(req.adminActor.role,req.params.section))return res.status(403).json({status:"fail",message:"Permission denied"});
   const page=Math.min(100000,Math.max(1,parseInt(input.page,10)||1));
   const limit=10;
   try {
-    const base = section.filter ? section.filter() : {};
+    const base = section.filter ? section.filter(req) : {};
     const clauses = [base];
     const status = String(input.status || "");
     if (req.params.section === "trips" && ["pending", "accepted", "started", "completed", "cancelled"].includes(status)) clauses.push({status});
