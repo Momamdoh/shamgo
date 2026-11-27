@@ -11,7 +11,7 @@ const { Wallet } = require("../models/Wallet");
 const { WalletTransaction } = require("../models/WalletTransaction");
 const { Trip } = require("../models/trip");
 const sections = new Map([
-  ["users", {model:User, fields:"fname lname email image isVerified isOnline createdAt"}],
+  ["users", {model:User, fields:"fname lname email phone image isVerified isOnline createdAt"}],
   ["drivers", {model:Driver, fields:"firstname lastname email phone image vehicleCategory carType carNumber adminApprovalStatus isOnline isVerified createdAt"}],
   ["traders", {model:Trader, fields:"name institutionName email phone image category adminApprovalStatus isVerified createdAt"}],
   ["trips", {model:Trip, fields:"user driver fname lname phone startText destinationText vehicleCategory price status createdAt"}],
@@ -20,7 +20,7 @@ const sections = new Map([
   ["transactions", {model:WalletTransaction, fields:"user order type reason amount currency createdAt"}],
   ["driver-subscriptions", {model:Driver, fields:"firstname lastname email image isSubscriptionActive subscriptionExpiresAt monthlyPaymentAmount monthlyPaymentCurrency lastMonthlyPaymentAt"}],
   ["trader-subscriptions", {model:Trader, fields:"name email image isSubscriptionActive subscriptionExpiresAt monthlyPaymentAmount monthlyPaymentCurrency lastMonthlyPaymentAt"}],
-  ["orders", {model:Order, fields:"user phone status totalPrice paymentMethod paymentStatus createdAt"}]
+  ["orders", {model:Order, fields:"user phone address status totalPrice paymentMethod paymentStatus createdAt"}]
 ]);
 sections.set("activeTrips", {...sections.get("trips"), filter: () => ({status: {$in: ["accepted", "started"]}})});
 sections.set("pendingOrders", {...sections.get("orders"), filter: () => ({status: "pending"})});
@@ -47,14 +47,31 @@ router.get("/records/:section",async(req,res,next)=>{
     const status = String(req.query.status || "");
     if (req.params.section === "trips" && ["pending", "accepted", "started", "completed", "cancelled"].includes(status)) clauses.push({status});
     if (req.params.section === "orders" && ["pending", "accepted", "shipped", "out_for_delivery", "completed", "rejected", "cancelled"].includes(status)) clauses.push({status});
-    const q = String(req.query.q || "").trim().slice(0,100);
-    if(q){
-      const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const regex = new RegExp(escaped,"i");
-      const matches = section.fields.split(" ").filter(f=>section.model.schema.path(f)?.instance === "String").map(f=>({[f]:regex}));
-      if (/^[a-fA-F0-9]{24}$/.test(q)) matches.push({_id:q});
-      if (/^\d+(\.\d+)?$/.test(q)) for(const f of section.fields.split(" ")) if(section.model.schema.path(f)?.instance === "Number") matches.push({[f]:Number(q)});
-      clauses.push(matches.length ? {$or:matches} : {_id:null});
+    const q = String(req.query.q || req.query.search || "").trim().slice(0,100);
+    if (q) {
+      const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const textFields = section.fields.split(" ").filter(f => section.model.schema.path(f)?.instance === "String");
+      const nameFields = model => model === User ? ["fname","lname","email","phone"] : model === Driver ? ["firstname","lastname","email","phone","carNumber"] : ["name","institutionName","email","phone"];
+      const related = [];
+      for (const [field, model] of [["user",User],["driver",Driver],["trader",Trader]]) {
+        if (section.model.schema.path(field)?.instance !== "ObjectId" && section.model.schema.path(field)?.instance !== "ObjectID") continue;
+        const fields = nameFields(model).filter(f => model.schema.path(f)?.instance === "String");
+        const ids = await model.find({$and:tokens.map(t=>({$or:fields.map(f=>({[f]:new RegExp(escape(t),"i")}))}))}).distinct("_id");
+        if(ids.length) related.push({[field]:{$in:ids}});
+      }
+      const direct = {$and:tokens.map(t => {
+        const regex = new RegExp(escape(t), "i");
+        const matches = textFields.map(f=>({[f]:regex}));
+        if (/^[a-fA-F0-9]{24}$/.test(t)) {
+          matches.push({_id:t});
+          for(const f of section.fields.split(" ")) if (["ObjectId","ObjectID"].includes(section.model.schema.path(f)?.instance)) matches.push({[f]:t});
+        }
+        if (/^\d+(\.\d+)?$/.test(t)) for(const f of section.fields.split(" ")) if(section.model.schema.path(f)?.instance === "Number") matches.push({[f]:Number(t)});
+        if(section.model === Order) matches.push({"items.title":regex});
+        return matches.length ? {$or:matches} : {_id:null};
+      })};
+      clauses.push({$or:[direct,...related]});
     }
     const filter = {$and:clauses};
     const [records,total]=await Promise.all([section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),section.model.countDocuments(filter)]);
