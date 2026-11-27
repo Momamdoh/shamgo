@@ -22,6 +22,10 @@ const sections = new Map([
   ["trader-subscriptions", {model:Trader, fields:"name email isSubscriptionActive subscriptionExpiresAt monthlyPaymentAmount monthlyPaymentCurrency lastMonthlyPaymentAt"}],
   ["orders", {model:Order, fields:"status totalPrice paymentMethod paymentStatus createdAt"}]
 ]);
+sections.set("activeTrips", {...sections.get("trips"), filter: () => ({status: {$in: ["accepted", "started"]}})});
+sections.set("pendingOrders", {...sections.get("orders"), filter: () => ({status: "pending"})});
+sections.set("activeDriverSubscriptions", {...sections.get("driver-subscriptions"), filter: () => ({isSubscriptionActive: true, subscriptionExpiresAt: {$gt: new Date()}})});
+sections.set("activeTraderSubscriptions", {...sections.get("trader-subscriptions"), filter: () => ({isSubscriptionActive: true, subscriptionExpiresAt: {$gt: new Date()}})});
 router.get("/dashboard", async (req,res,next)=>{
   try {
     const keys = ["users","drivers","traders","trips","products","wallets","transactions","orders"];
@@ -38,7 +42,8 @@ router.get("/records/:section",async(req,res,next)=>{
   const page=Math.min(100000,Math.max(1,parseInt(req.query.page,10)||1));
   const limit=30;
   try {
-    const [records,total]=await Promise.all([section.model.find().select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),section.model.countDocuments()]);
+    const filter = section.filter ? section.filter() : {};
+    const [records,total]=await Promise.all([section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),section.model.countDocuments(filter)]);
     res.json({status:"success",records,total,page,limit});
   }catch(e){next(e);}
 });
