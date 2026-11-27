@@ -36,18 +36,20 @@ router.get("/dashboard", async (req,res,next)=>{
     res.json({status:"success",stats:{...Object.fromEntries(keys.map((k,i)=>[k,counts[i]])),pendingDrivers,pendingTraders,activeTrips,pendingOrders,activeDriverSubscriptions,activeTraderSubscriptions}});
   } catch(e){next(e);}
 });
-router.get("/records/:section",async(req,res,next)=>{
+async function readRecords(req,res,next){
+  const input = req.method === "POST" ? req.body : req.query;
+  if (!input || typeof input !== "object") return res.status(400).json({status:"fail",message:"Missing search parameters"});
   const section=sections.get(req.params.section);
   if(!section)return res.status(404).json({status:"fail",message:"Unknown section"});
-  const page=Math.min(100000,Math.max(1,parseInt(req.query.page,10)||1));
+  const page=Math.min(100000,Math.max(1,parseInt(input.page,10)||1));
   const limit=10;
   try {
     const base = section.filter ? section.filter() : {};
     const clauses = [base];
-    const status = String(req.query.status || "");
+    const status = String(input.status || "");
     if (req.params.section === "trips" && ["pending", "accepted", "started", "completed", "cancelled"].includes(status)) clauses.push({status});
     if (req.params.section === "orders" && ["pending", "accepted", "shipped", "out_for_delivery", "completed", "rejected", "cancelled"].includes(status)) clauses.push({status});
-    const q = String(req.query.q || req.query.search || "").trim().slice(0,100);
+    const q = String(input.q || input.search || "").trim().slice(0,100);
     if (q) {
       const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const tokens = q.split(/\s+/).filter(Boolean);
@@ -75,7 +77,9 @@ router.get("/records/:section",async(req,res,next)=>{
     }
     const filter = {$and:clauses};
     const [records,total]=await Promise.all([section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),section.model.countDocuments(filter)]);
-    res.json({status:"success",records,total,page,limit});
+    res.json({status:"success",records,total,page,limit,appliedQuery:q,appliedStatus:status,section:req.params.section,searchVersion:4});
   }catch(e){next(e);}
-});
+}
+router.get("/records/:section", readRecords);
+router.post("/records/:section/search", readRecords);
 module.exports=router;
