@@ -26,6 +26,13 @@ const UserSchema = new mongoose.Schema(
       default: false,
     },
 
+    adminRole: {
+      type: String,
+      enum: ["executive", "accountant", "customer_service", "review_support", "field_agent"],
+      default: null,
+    },
+    adminEnabled: { type: Boolean, default: true },
+
     lname: {
       type: String,
       required: true,
@@ -114,7 +121,7 @@ UserSchema.methods.generateToken = function () {
     {
       id: this._id,
       role: "user",
-      isAdmin: this.isAdmin,
+      isAdmin: this.isAdmin === true && this.email === "admin@gmail.com" && this.adminEnabled !== false,
     },
     process.env.JWT_SECRET_KEY,
     { expiresIn: "30d" }
@@ -130,7 +137,6 @@ function ValidateUserRegister(obj) {
     lname: Joi.string().trim().min(2).max(200).required(),
     password: Joi.string().trim().min(6).required(),
     gender: Joi.string().valid("male", "female").required(),
-    isAdmin: Joi.boolean(),
     image: Joi.string(),
     fcmToken: Joi.string().optional(),
   });
