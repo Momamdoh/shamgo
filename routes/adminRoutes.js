@@ -34,7 +34,7 @@ sections.set("ownTraders", {model:Trader, fields:"name institutionName email pho
 const finance = new Set(["wallets","transactions","driver-subscriptions","trader-subscriptions","activeDriverSubscriptions","activeTraderSubscriptions"]);
 function canRead(role,key){
  if(role==='owner'||role==='executive') return !['ownDrivers','ownTraders','currentOrders'].includes(key);
- if(role==='accountant') return finance.has(key);
+ if(role==='accountant') return finance.has(key) && key !== 'wallets';
  if(role==='customer_service') return key==='currentOrders';
  if(role==='field_agent') return ['ownDrivers','ownTraders'].includes(key);
  return false;
@@ -50,12 +50,14 @@ router.get('/dashboard',async(req,res,next)=>{
    stats.pendingTraders=await Trader.countDocuments({adminApprovalStatus:'pending',isVerified:true});
   }
   if(role==='owner') {stats.manageOrders=stats.orders;stats.staff=await User.countDocuments({isAdmin:true,adminRole:{$ne:null},adminEnabled:{$ne:false}});stats.audit=await Audit.countDocuments();}
-  if(role==='executive') stats.manageOrders=stats.orders;
+  if(role==='executive') stats.team=await User.countDocuments({isAdmin:true,adminRole:{$ne:null},adminEnabled:{$ne:false}});
+  if(admin.has(role,'supportChat')) stats.supportChat = null;
   res.json({status:'success',stats,role,allowedSections:Object.keys(stats)});
  }catch(e){next(e);}
 });
 const owner=(req,res,next)=>req.adminActor.role==='owner'?next():res.status(403).json({status:'fail',message:'Permission denied'});
 const staffFields='_id fname lname email adminRole adminEnabled';
+router.get('/team',(req,res,next)=>['owner','executive'].includes(req.adminActor.role)?next():res.status(403).json({status:'fail',message:'Permission denied'}),async(req,res,next)=>{try{const records=await User.find({isAdmin:true,adminRole:{$ne:null}}).select(staffFields).sort({fname:1}).lean();res.json({status:'success',records});}catch(e){next(e);}});
 router.get('/staff',owner,async(req,res,next)=>{try{const records=await User.find({isAdmin:true,adminRole:{$ne:null},_id:{$ne:req.adminActor.id}}).select(staffFields).sort({fname:1}).lean();res.json({status:'success',records});}catch(e){next(e);}});
 router.post('/staff',owner,async(req,res,next)=>{try{
  const {email,role,createAccount,fname,lname,gender,password}=req.body||{};
@@ -153,4 +155,56 @@ router.post("/search-v5/:section", (req,res,next) => {
   if (!req.body || typeof req.body.q !== "string" || !Number.isInteger(req.body.page) || typeof req.body.status !== "string") return res.status(400).json({status:"fail",message:"V5 search body invalid"});
   return readRecords(req,res,next);
 });
+
+// Staff chat is limited to conversations in which the authenticated employee participates.
+// The Firebase Admin SDK is used server-side so every action passes the RBAC/audit middleware.
+const supportAllowed=(req,res,next)=>admin.has(req.adminActor.role,'supportChat')?next():res.status(403).json({status:'fail',message:'Permission denied'});
+const dbChat=()=>require('../config/firebase').firestore();
+const chatModels={user:User,driver:Driver,trader:Trader};
+const safeName=(v)=>String(v.name||`${v.fname||v.firstname||''} ${v.lname||v.lastname||''}`.trim()||'').slice(0,200);
+const chatId=(a,b)=>[String(a),String(b)].sort().join('_');
+const validId=v=>typeof v==='string'&&/^[a-f0-9]{24}$/i.test(v);
+const iso=v=>v&&typeof v.toDate==='function'?v.toDate().toISOString():null;
+router.get('/support/contacts',supportAllowed,async(req,res,next)=>{try{
+ const q=typeof req.query.q==='string'?req.query.q.trim().slice(0,100):'';
+ const type=req.query.type;
+ if(!Object.hasOwn(chatModels,type))return res.status(400).json({status:'fail',message:'Invalid contact type'});
+ const model=chatModels[type]; const fields=(type==='user'?['fname','lname','email']:type==='driver'?['firstname','lastname','email','phone']:['name','institutionName','email','phone']).filter(f=>model.schema.path(f)?.instance==='String');
+ const tokens=q.split(/\s+/).filter(Boolean); const filter=tokens.length ? {$and:tokens.map(t=>({$or:fields.map(f=>({[f]:new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i')}))}))} : {};
+ if(type==='user') filter.isAdmin={$ne:true};
+ const page=Math.min(100000,Math.max(1,parseInt(req.query.page,10)||1));
+ const limit=20;
+ const [total,rows]=await Promise.all([model.countDocuments(filter),model.find(filter).select(fields.join(' ')+' image').sort({_id:1}).skip((page-1)*limit).limit(limit).lean()]);
+ res.json({status:'success',page,limit,total,records:rows.map(v=>({id:String(v._id),name:safeName(v),type,image:v.image||''}))});
+}catch(e){next(e);}});
+router.get('/support/chats',supportAllowed,async(req,res,next)=>{try{
+ const actor=req.adminActor.id;
+ const snap=await dbChat().collection('conversations').where('participants','array-contains',actor).limit(100).get();
+ const records=snap.docs.map(d=>{const v=d.data();const other=(v.participants||[]).find(x=>x!==actor);return {id:d.id,receiverId:other,name:v.participantNames?.[other]||'',type:v.participantTypes?.[other]||'user',lastMessage:v.lastMessage||'',timestamp:iso(v.timestamp)};}).filter(v=>validId(v.receiverId)&&Object.hasOwn(chatModels,v.type)&&v.id===chatId(actor,v.receiverId));
+ records.sort((a,b)=>String(b.timestamp||'').localeCompare(String(a.timestamp||'')));
+ res.json({status:'success',records});
+}catch(e){next(e);}});
+router.get('/support/chats/:id/messages',supportAllowed,async(req,res,next)=>{try{
+ const actor=req.adminActor.id; const parts=req.params.id.split('_');
+ if(parts.length!==2||!parts.every(validId)||!parts.includes(actor)||parts[0]===parts[1]||req.params.id!==chatId(...parts))return res.status(403).json({status:'fail',message:'Permission denied'});
+ const ref=dbChat().collection('conversations').doc(req.params.id);const parent=await ref.get();
+ if(!parent.exists)return res.json({status:'success',records:[]});
+ if(!parent.data().participants?.includes(actor))return res.status(403).json({status:'fail',message:'Permission denied'});
+ const snap=await ref.collection('messages').orderBy('timestamp','desc').limit(100).get();
+ res.json({status:'success',records:snap.docs.map(d=>{const v=d.data();return {id:d.id,text:v.text||'',senderId:v.senderId,senderName:v.senderName||'',timestamp:iso(v.timestamp)};})});
+}catch(e){next(e);}});
+router.post('/support/chats/:id/messages',supportAllowed,async(req,res,next)=>{try{
+ const actor=req.adminActor;const {receiverId,receiverType,text}=req.body||{};
+ if(!validId(receiverId)||receiverId===actor.id||!Object.hasOwn(chatModels,receiverType)||req.params.id!==chatId(actor.id,receiverId)||typeof text!=='string'||!text.trim()||text.length>2000)return res.status(400).json({status:'fail',message:'Invalid message'});
+ const filter={_id:receiverId};if(receiverType==='user')filter.isAdmin={$ne:true};
+ const recipient=await chatModels[receiverType].findOne(filter).select('name fname lname firstname lastname').lean();
+ if(!recipient)return res.status(404).json({status:'fail',message:'Recipient not found'});
+ const firebase=require('../config/firebase');const db=dbChat();const ref=db.collection('conversations').doc(req.params.id);
+ const stamp=firebase.firestore.FieldValue.serverTimestamp();const name=safeName(recipient);
+ await db.runTransaction(async tx=>{const previous=await tx.get(ref);if(previous.exists&&!previous.data().participants?.includes(actor.id))throw new Error('Conversation access denied');
+ tx.set(ref.collection('messages').doc(),{text:text.trim(),senderId:actor.id,receiverId,senderName:actor.name,receiverName:name,senderType:'user',receiverType,timestamp:stamp});
+ tx.set(ref,{participants:[actor.id,receiverId],participantNames:{[actor.id]:actor.name,[receiverId]:name},participantTypes:{[actor.id]:'user',[receiverId]:receiverType},lastMessage:text.trim(),timestamp:stamp},{merge:true});});
+ res.json({status:'success'});
+}catch(e){next(e);}});
+
 module.exports=router;
