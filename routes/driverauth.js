@@ -1,3 +1,4 @@
+const dashboardAdmin = require("../middlewares/dashboardAdmin");
 const express = require("express");
 const router = express.Router();
 
@@ -38,10 +39,10 @@ router.post("/verify-reset-code", verifyDriverResetCode);
 
 router.post("/reset-password", resetDriverPassword);
 
-router.post("/approve-driver", approveDriverByAdmin);
+router.post("/approve-driver", dashboardAdmin, approveDriverByAdmin);
 
-router.post("/reject-driver", rejectDriverByAdmin);
+router.post("/reject-driver", dashboardAdmin, rejectDriverByAdmin);
 
-router.get("/pending-drivers", getPendingDriversForAdmin);
+router.get("/pending-drivers", dashboardAdmin, getPendingDriversForAdmin);
 
 module.exports = router;

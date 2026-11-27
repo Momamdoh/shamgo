@@ -1,3 +1,4 @@
+const dashboardAdmin = require("../middlewares/dashboardAdmin");
 const express = require("express");
 const router = express.Router();
 
@@ -38,10 +39,10 @@ router.post("/verify-reset-code", verifyTraderResetCode);
 
 router.post("/reset-password", resetTraderPassword);
 
-router.get("/pending-traders", getPendingTradersForAdmin);
+router.get("/pending-traders", dashboardAdmin, getPendingTradersForAdmin);
 
-router.post("/approve-trader", approveTraderByAdmin);
+router.post("/approve-trader", dashboardAdmin, approveTraderByAdmin);
 
-router.post("/reject-trader", rejectTraderByAdmin);
+router.post("/reject-trader", dashboardAdmin, rejectTraderByAdmin);
 
 module.exports = router;

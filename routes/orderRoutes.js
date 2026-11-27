@@ -1,3 +1,4 @@
+const dashboardAdmin = require("../middlewares/dashboardAdmin");
 const express = require("express");
 
 const {
@@ -43,7 +44,7 @@ router.post("/:orderId/shamcash/verify", verifyOrderShamCashPayment);
 // ===============================
 // Admin Orders
 // ===============================
-router.get("/admin", getAdminOrders);
+router.get("/admin", dashboardAdmin, getAdminOrders);
 
 // ===============================
 // Public Trader Order Count (No Customer Details)
@@ -70,7 +71,7 @@ router.get("/user/:userId", getUserOrders);
 // ===============================
 // Admin Update Order Status
 // ===============================
-router.patch("/:orderId/status", updateOrderStatus);
+router.patch("/:orderId/status", dashboardAdmin, updateOrderStatus);
 
 // ===============================
 // User Cancel Order
