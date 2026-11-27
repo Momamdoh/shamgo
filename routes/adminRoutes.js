@@ -77,9 +77,13 @@ async function readRecords(req,res,next){
     }
     const filter = {$and:clauses};
     const [records,total]=await Promise.all([section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),section.model.countDocuments(filter)]);
-    res.json({status:"success",records,total,page,limit,appliedQuery:q,appliedStatus:status,section:req.params.section,searchVersion:4});
+    res.json({status:"success",records,total,page,limit,appliedQuery:q,appliedStatus:status,section:req.params.section,searchVersion:req.path.startsWith("/search-v5/") ? 5 : 4});
   }catch(e){next(e);}
 }
 router.get("/records/:section", readRecords);
 router.post("/records/:section/search", readRecords);
+router.post("/search-v5/:section", (req,res,next) => {
+  if (!req.body || typeof req.body.q !== "string" || !Number.isInteger(req.body.page) || typeof req.body.status !== "string") return res.status(400).json({status:"fail",message:"V5 search body invalid"});
+  return readRecords(req,res,next);
+});
 module.exports=router;
