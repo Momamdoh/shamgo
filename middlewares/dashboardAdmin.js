@@ -4,8 +4,8 @@ const Audit = require('../models/AdminAuditLog');
 const roles = {
  executive: ['allRead','financeRead','ordersFull','review'],
  accountant: ['financeRead','reportsExport'],
- customer_service: ['currentOrders','customerCancel'],
- review_support: ['review'],
+ customer_service: ['currentOrders','customerCancel','supportChat'],
+ review_support: ['supportChat'],
  field_agent: ['ownRegistrations']
 };
 const has = (role, permission) => role === 'owner' || (roles[role] || []).includes(permission);
