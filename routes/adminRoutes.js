@@ -13,7 +13,7 @@ const { Trip } = require("../models/trip");
 const sections = new Map([
   ["users", {model:User, fields:"fname lname email phone image isVerified isOnline createdAt"}],
   ["drivers", {model:Driver, fields:"firstname lastname email phone image vehicleCategory carType carNumber adminApprovalStatus isOnline isVerified createdAt"}],
-  ["traders", {model:Trader, fields:"name institutionName email phone image category adminApprovalStatus isVerified createdAt"}],
+  ["traders", {model:Trader, fields:"name institutionName email phone image category adminApprovalStatus isVerified isOnline createdAt"}],
   ["trips", {model:Trip, fields:"user driver fname lname phone startText destinationText vehicleCategory price status createdAt"}],
   ["products", {model:TraderAd, fields:"title category price image isActive trader createdAt"}],
   ["wallets", {model:Wallet, fields:"user balance currency createdAt"}],
@@ -36,6 +36,17 @@ router.get("/dashboard", async (req,res,next)=>{
     res.json({status:"success",stats:{...Object.fromEntries(keys.map((k,i)=>[k,counts[i]])),pendingDrivers,pendingTraders,activeTrips,pendingOrders,activeDriverSubscriptions,activeTraderSubscriptions}});
   } catch(e){next(e);}
 });
+function queryRecords(section, filter, page, limit) {
+  const query = section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit);
+  for (const [field, model, select] of [
+    ["user", User, "fname lname image isVerified"],
+    ["driver", Driver, "firstname lastname image isVerified"],
+    ["trader", Trader, "name institutionName image isVerified"]
+  ]) {
+    if (section.fields.split(" ").includes(field) && ["ObjectId", "ObjectID"].includes(section.model.schema.path(field)?.instance)) query.populate({path: field, model, select});
+  }
+  return query.lean();
+}
 async function readRecords(req,res,next){
   const input = req.method === "POST" ? req.body : req.query;
   if (!input || typeof input !== "object") return res.status(400).json({status:"fail",message:"Missing search parameters"});
@@ -76,7 +87,7 @@ async function readRecords(req,res,next){
       clauses.push({$or:[direct,...related]});
     }
     const filter = {$and:clauses};
-    const [records,total]=await Promise.all([section.model.find(filter).select(section.fields).sort({_id:-1}).skip((page-1)*limit).limit(limit).lean(),section.model.countDocuments(filter)]);
+    const [records,total]=await Promise.all([queryRecords(section, filter, page, limit),section.model.countDocuments(filter)]);
     res.json({status:"success",records,total,page,limit,appliedQuery:q,appliedStatus:status,section:req.params.section,searchVersion:req.path.startsWith("/search-v5/") ? 5 : 4});
   }catch(e){next(e);}
 }
