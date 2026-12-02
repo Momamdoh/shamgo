@@ -56,7 +56,7 @@ router.get('/dashboard',async(req,res,next)=>{
  }catch(e){next(e);}
 });
 const owner=(req,res,next)=>req.adminActor.role==='owner'?next():res.status(403).json({status:'fail',message:'Permission denied'});
-const staffFields='_id fname lname email adminRole adminEnabled';
+const staffFields='_id fname lname email gender adminRole adminEnabled';
 router.get('/team',(req,res,next)=>['owner','executive'].includes(req.adminActor.role)?next():res.status(403).json({status:'fail',message:'Permission denied'}),async(req,res,next)=>{try{const records=await User.find({isAdmin:true,adminRole:{$ne:null}}).select(staffFields).sort({fname:1}).lean();res.json({status:'success',records});}catch(e){next(e);}});
 router.get('/staff',owner,async(req,res,next)=>{try{const records=await User.find({isAdmin:true,adminRole:{$ne:null},_id:{$ne:req.adminActor.id}}).select(staffFields).sort({fname:1}).lean();res.json({status:'success',records});}catch(e){next(e);}});
 router.post('/staff',owner,async(req,res,next)=>{try{
@@ -77,6 +77,29 @@ router.post('/staff',owner,async(req,res,next)=>{try{
  if(user.isAdmin&&!user.adminRole)return res.status(409).json({status:'fail',message:'Resolve existing legacy admin manually'});
  user.isAdmin=true;user.adminRole=role;user.adminEnabled=true;await user.save();
  res.json({status:'success',message:'Employee access assigned'});
+}catch(e){if(e.code===11000)return res.status(409).json({status:'fail',message:'Email already exists'});next(e);}});
+router.post('/staff/:id/update',owner,async(req,res,next)=>{try{
+ const id=req.params.id;
+ if(!/^[a-f0-9]{24}$/i.test(id)||id===String(req.adminActor.id))return res.status(400).json({status:'fail',message:'Invalid employee'});
+ const {email,fname,lname,gender,role,adminEnabled,password}=req.body||{};
+ if(typeof email!=='string'||require('joi').string().email().max(100).validate(email.trim()).error||typeof role!=='string'||role==='owner'||!Object.hasOwn(admin.roles,role)||typeof adminEnabled!=='boolean'||typeof fname!=='string'||typeof lname!=='string'||fname.trim().length<2||lname.trim().length<2||fname.trim().length>100||lname.trim().length>100||!['male','female'].includes(gender))return res.status(400).json({status:'fail',message:'Invalid employee details'});
+ const address=email.trim().toLowerCase();
+ if(address==='admin@gmail.com')return res.status(403).json({status:'fail',message:'Owner account is protected'});
+ const filter={_id:id,isAdmin:true,adminRole:{$nin:[null,'owner']},email:{$not:/^admin@gmail\.com$/i}};
+ const user=await User.findOne(filter).select(staffFields);
+ if(!user)return res.status(404).json({status:'fail',message:'Employee not found'});
+ const escaped=address.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ if(await User.exists({_id:{$ne:id},email:new RegExp('^'+escaped+'$','i')}))return res.status(409).json({status:'fail',message:'Email already exists'});
+ const changes={fname:fname.trim(),lname:lname.trim(),email:address,gender,adminRole:role,adminEnabled};
+ if(password!==undefined&&password!==''){
+   if(typeof password!=='string'||password.length<12||Buffer.byteLength(password)>72||password!==password.trim())return res.status(400).json({status:'fail',message:'Password must have at least 12 characters (max 72 bytes)'});
+   changes.password=await require('bcrypt').hash(password,12);
+   changes.resetPasswordCode=null;changes.resetPasswordExpire=null;
+ }
+ if(address!==user.email){changes.isVerified=false;changes.verificationCode=null;changes.resetPasswordCode=null;changes.resetPasswordExpire=null;}
+ const record=await User.findOneAndUpdate(filter,{$set:changes},{new:true,runValidators:true}).select(staffFields).lean();
+ if(!record)return res.status(404).json({status:'fail',message:'Employee not found'});
+ res.json({status:'success',message:'Employee updated',record});
 }catch(e){if(e.code===11000)return res.status(409).json({status:'fail',message:'Email already exists'});next(e);}});
 router.delete('/staff/:id',owner,async(req,res,next)=>{try{
  if(!/^[a-f0-9]{24}$/i.test(req.params.id)||req.params.id===req.adminActor.id)return res.status(400).json({status:'fail',message:'Invalid employee'});
