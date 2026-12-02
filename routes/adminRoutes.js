@@ -59,8 +59,8 @@ router.get('/registration-review/pending',registrationReviewAllowed,async(req,re
   Trader.find(pendingRegistrationFilter).select('_id name address phone institutionName category nationalId email image adminApprovalStatus createdAt').sort({createdAt:-1}).lean()
  ]);
  const current = req.adminActor.role === 'field_agent' ? await Promise.all([
-  Driver.find({adminApprovalStatus:'approved'}).select('_id firstname lastname email phone image adminApprovalStatus').sort({_id:-1}).lean(),
-  Trader.find({adminApprovalStatus:'approved'}).select('_id name email phone image adminApprovalStatus').sort({_id:-1}).lean()
+  Driver.find({adminApprovalStatus:'approved'}).select('_id firstname lastname email phone image licenseImage licenseNumber nationalId carType carNumber vehicleCategory adminApprovalStatus isVerified isOnline createdAt').sort({_id:-1}).lean(),
+  Trader.find({adminApprovalStatus:'approved'}).select('_id name email phone image address institutionName category nationalId adminApprovalStatus isVerified isOnline createdAt').sort({_id:-1}).lean()
  ]) : [[],[]];
  res.json({status:'success',drivers,traders,current:[...current[0].map(v=>({...v,kind:'drivers'})),...current[1].map(v=>({...v,kind:'traders'}))]});
 }catch(e){next(e);}});
