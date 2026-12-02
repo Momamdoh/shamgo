@@ -39,13 +39,57 @@ function canRead(role,key){
  if(role==='field_agent') return ['ownDrivers','ownTraders'].includes(key);
  return false;
 }
-router.get('/me',(req,res)=>res.json({status:'success',actor:req.adminActor}));
+// Account-specific review permission: never trust an email or role supplied by the client.
+async function canReviewRegistrations(req) {
+ if (admin.has(req.adminActor.role,'review')) return true;
+ if (req.adminActor.role !== 'field_agent') return false;
+ return Boolean(await User.exists({_id:req.adminActor.id,email:/^omran\.waleed\.shamgo@gmail\.com$/i,isAdmin:true,adminRole:'field_agent',adminEnabled:{$ne:false}}));
+}
+router.get('/me',async(req,res,next)=>{try{
+ res.json({status:'success',actor:{...req.adminActor,canReviewRegistrations:await canReviewRegistrations(req)}});
+}catch(e){next(e);}});
+const registrationReviewAllowed=async(req,res,next)=>{try{
+ if(!await canReviewRegistrations(req))return res.status(403).json({status:'fail',message:'Permission denied'});
+ next();
+}catch(e){next(e);}};
+const pendingRegistrationFilter={adminApprovalStatus:'pending',isVerified:true};
+router.get('/registration-review/pending',registrationReviewAllowed,async(req,res,next)=>{try{
+ const [drivers,traders]=await Promise.all([
+  Driver.find(pendingRegistrationFilter).select('_id firstname lastname email phone image licenseImage licenseNumber nationalId carType carNumber vehicleCategory adminApprovalStatus createdAt').sort({createdAt:-1}).lean(),
+  Trader.find(pendingRegistrationFilter).select('_id name address phone institutionName category nationalId email image adminApprovalStatus createdAt').sort({createdAt:-1}).lean()
+ ]);
+ const current = req.adminActor.role === 'field_agent' ? await Promise.all([
+  Driver.find({adminApprovalStatus:'approved'}).select('_id firstname lastname email phone image adminApprovalStatus').sort({_id:-1}).lean(),
+  Trader.find({adminApprovalStatus:'approved'}).select('_id name email phone image adminApprovalStatus').sort({_id:-1}).lean()
+ ]) : [[],[]];
+ res.json({status:'success',drivers,traders,current:[...current[0].map(v=>({...v,kind:'drivers'})),...current[1].map(v=>({...v,kind:'traders'}))]});
+}catch(e){next(e);}});
+router.post('/registration-review/:kind/:id',registrationReviewAllowed,async(req,res,next)=>{try{
+ const {kind,id}=req.params;
+ const {decision,reason}=req.body||{};
+ if(!['drivers','traders'].includes(kind)||!/^[a-f0-9]{24}$/i.test(id)||!['approved','rejected'].includes(decision))return res.status(400).json({status:'fail',message:'Invalid review request'});
+ if(decision==='rejected'&&(typeof reason!=='string'||!reason.trim()||reason.length>500))return res.status(400).json({status:'fail',message:'Invalid rejection reason'});
+ const model=kind==='drivers'?Driver:Trader;
+ // Compare-and-set prevents overwriting a decision made by another reviewer.
+ const record=await model.findOneAndUpdate({_id:id,...pendingRegistrationFilter},{$set:{adminApprovalStatus:decision,adminRejectedReason:decision==='rejected'?reason.trim():null,adminReviewedAt:new Date()}},{new:true,runValidators:true}).select('_id email adminApprovalStatus').lean();
+ if(!record)return res.status(409).json({status:'fail',message:'الطلب غير موجود أو تمت مراجعته بالفعل'});
+ // Preserve the existing driver email notification behavior; a mail failure cannot undo a saved decision.
+ let notificationFailed=false;
+ if(kind==='drivers'){
+  try{
+   const transporter=require('nodemailer').createTransport({service:'gmail',auth:{user:process.env.USER_EMAIL,pass:process.env.USER_PASSWORD},connectionTimeout:5000,greetingTimeout:5000,socketTimeout:5000});
+   await transporter.sendMail({from:`"Shamgo" <${process.env.USER_EMAIL}>`,to:record.email,subject:decision==='approved'?'تمت الموافقة على حساب السائق':'تم رفض حساب السائق',text:decision==='approved'?'تمت الموافقة على حسابك كسائق في Shamgo. يمكنك الآن تسجيل الدخول.':`تم رفض حسابك كسائق في Shamgo. السبب: ${reason.trim()}`});
+  }catch(e){notificationFailed=true;console.error('Driver review email failed:',e.message);}
+ }
+ res.json({status:'success',message:(decision==='approved'?'تمت الموافقة على الحساب':'تم رفض الحساب مع الاحتفاظ ببياناته')+(notificationFailed?' - تعذر إرسال البريد الإلكتروني':''),notificationFailed});
+}catch(e){next(e);}});
 router.get('/dashboard',async(req,res,next)=>{
  try {
   const role=req.adminActor.role; const stats={};
   const keys=[...sections.keys()].filter(k=>canRead(role,k));
   await Promise.all(keys.map(async k=>{const s=sections.get(k);stats[k]=await s.model.countDocuments(s.filter?s.filter(req):{});}));
-  if(admin.has(role,'review')) {
+  if(await canReviewRegistrations(req)) {
+   if(role==='field_agent'){delete stats.ownDrivers;delete stats.ownTraders;stats.currentRegistrations=await Driver.countDocuments({adminApprovalStatus:'approved'})+await Trader.countDocuments({adminApprovalStatus:'approved'});}
    stats.pendingDrivers=await Driver.countDocuments({adminApprovalStatus:'pending',isVerified:true});
    stats.pendingTraders=await Trader.countDocuments({adminApprovalStatus:'pending',isVerified:true});
   }
