@@ -1,3 +1,4 @@
+
 require("dotenv").config();
 
 const express = require("express");
@@ -16,6 +17,7 @@ const orderRoutes = require("./routes/orderRoutes");
 const walletRoutes = require("./routes/walletRoutes");
 const traderRatingRoutes = require("./routes/traderRatingRoutes");
 const adminRoutes = require("./routes/adminRoutes");
+const representativeRoutes = require("./routes/representativeRoutes");
 
 const app = express();
 
@@ -47,6 +49,7 @@ app.use("/api/orders", orderRoutes);
 app.use("/api/wallet", walletRoutes);
 app.use("/api/trader-ratings", traderRatingRoutes);
 app.use("/api/admin", adminRoutes);
+app.use("/api/representatives", representativeRoutes);
 
 app.use("/", (req, res) => {
   res.json("Welcome!!");

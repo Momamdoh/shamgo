@@ -373,6 +373,7 @@ router.get("/dashboard", async (req, res, next) => {
     }
     if (role === "owner") {
       stats.manageOrders = stats.orders;
+      stats.representatives = await require('../models/Representative').countDocuments();
       stats.staff = await User.countDocuments({
         isAdmin: true,
         adminRole: { $ne: null },
@@ -1114,4 +1115,8 @@ router.post(
   },
 );
 
+const representative = require('../controllers/representativeController');
+router.get('/representatives', representative.manager, representative.list);
+router.get('/representatives/:id/visits', representative.manager, representative.details);
+router.post('/representatives/:id/status', representative.manager, representative.setStatus);
 module.exports = router;
