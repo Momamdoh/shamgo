@@ -1120,4 +1120,6 @@ router.get('/representatives', representative.manager, representative.list);
 router.post('/representatives', representative.manager, representative.createRepresentative);
 router.get('/representatives/:id/visits', representative.manager, representative.details);
 router.post('/representatives/:id/status', representative.manager, representative.setStatus);
+router.get('/representatives/visits/pending', representative.manager, representative.pendingVisits);
+router.post('/representatives/visits/:id/review', representative.manager, representative.reviewVisit);
 module.exports = router;
