@@ -12,12 +12,12 @@ const phone = x => { const p = str(x,40).replace(/[\s().-]/g,'').replace(/^00/,'
 const email = x => str(x,150).toLowerCase();
 const dateKey = d => { const p = new Intl.DateTimeFormat('en-CA',{timeZone:process.env.REPRESENTATIVE_TIMEZONE || 'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(d); const get = k=>p.find(v=>v.type===k).value; return `${get('year')}-${get('month')}-${get('day')}`; };
 const dayFilter = x => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && !isNaN(Date.parse(x)) && new Date(x).toISOString().slice(0,10) === x;
-exports.register = wrap(async(req,res)=>{
+exports.createRepresentative = wrap(async(req,res)=>{
  const b=req.body||{}, name=str(b.name,120), address=email(b.email), p=phone(b.phone), pw=b.password;
  if(!name||!/^\S+@\S+\.\S+$/.test(address)||!p||typeof pw!=='string'||pw.length<12||Buffer.byteLength(pw)>72) return fail(res,400,'Enter valid data, international phone and password (12+ characters, max 72 bytes)');
  await Representative.createIndexes();
- await Representative.create({name,email:address,phone:p,password:await bcrypt.hash(pw,12)});
- res.status(201).json({status:'success',message:'Registration submitted; awaiting approval'});
+ await Representative.create({name,email:address,phone:p,password:await bcrypt.hash(pw,12),status:'active'});
+ res.status(201).json({status:'success',message:'Representative account created'});
 });
 exports.login = wrap(async(req,res)=>{
  const b=req.body||{}; if(typeof b.password!=='string'||Buffer.byteLength(b.password)>72) return fail(res,401,'Invalid credentials');

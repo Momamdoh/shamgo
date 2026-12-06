@@ -1117,6 +1117,7 @@ router.post(
 
 const representative = require('../controllers/representativeController');
 router.get('/representatives', representative.manager, representative.list);
+router.post('/representatives', representative.manager, representative.createRepresentative);
 router.get('/representatives/:id/visits', representative.manager, representative.details);
 router.post('/representatives/:id/status', representative.manager, representative.setStatus);
 module.exports = router;
