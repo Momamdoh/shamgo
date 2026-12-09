@@ -12,7 +12,10 @@ const UserSchema = new mongoose.Schema(
       maxlength: 100,
       unique: true,
     },
-
+    phone: {
+      type: String,
+      trim: true,
+    },
     fname: {
       type: String,
       required: true,
@@ -20,19 +23,16 @@ const UserSchema = new mongoose.Schema(
       minlength: 2,
       maxlength: 100,
     },
-
     isAdmin: {
       type: Boolean,
       default: false,
     },
-
     adminRole: {
       type: String,
       enum: ["executive", "accountant", "customer_service", "review_support", "field_agent"],
       default: null,
     },
     adminEnabled: { type: Boolean, default: true },
-
     lname: {
       type: String,
       required: true,
@@ -40,65 +40,53 @@ const UserSchema = new mongoose.Schema(
       minlength: 2,
       maxlength: 100,
     },
-
     password: {
       type: String,
       required: true,
       trim: true,
       minlength: 6,
     },
-
     gender: {
       type: String,
       enum: ["male", "female"],
       required: true,
     },
-
     isDriver: {
       type: Boolean,
       default: false,
     },
-
     isVerified: {
       type: Boolean,
       default: false,
     },
-
     verificationCode: {
       type: Number,
     },
-
     image: {
       type: String,
       default:
         "https://w7.pngwing.com/pngs/178/595/png-transparent-user-profile-computer-icons-login-user-avatars.png",
     },
-
     fcmToken: {
       type: String,
       default: null,
     },
-
     resetPasswordCode: {
       type: Number,
       default: null,
     },
-
     resetPasswordExpire: {
       type: Date,
       default: null,
     },
-
     stripeCustomerId: {
       type: String,
       default: null,
     },
-
     isOnline: {
       type: Boolean,
       default: false,
     },
-
     location: {
       type: {
         type: String,
@@ -115,6 +103,10 @@ const UserSchema = new mongoose.Schema(
 );
 
 UserSchema.index({ location: "2dsphere" });
+UserSchema.index(
+  { phone: 1 },
+  { unique: true, partialFilterExpression: { phone: { $type: "string" } } }
+);
 
 UserSchema.methods.generateToken = function () {
   return jwt.sign(

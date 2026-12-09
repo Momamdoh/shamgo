@@ -21,62 +21,205 @@ const generateVerificationCode = () => {
 /**
  * SIGNUP
  */
+const crypto = require("crypto");
+const WHAPI_TOKEN = "OlumTSBDxi1pCwsMy0p2NeOhu7eurGQH";
+const mongoose = require("mongoose");
+
+const customerOtpSchema = new mongoose.Schema({
+  _id: String,
+  sendTimes: [Date],
+  challenge: String,
+  signupHash: String,
+  codeHash: String,
+  expiresAt: Date,
+  attempts: Number,
+  purgeAt: Date,
+}, { versionKey: false });
+
+customerOtpSchema.index({ purgeAt: 1 }, { expireAfterSeconds: 0 });
+
+const CustomerSignupOtp = mongoose.models.CustomerSignupOtp ||
+  mongoose.model("CustomerSignupOtp", customerOtpSchema);
+
+const otpHash = (value) =>
+  crypto.createHmac("sha256", process.env.JWT_SECRET_KEY)
+    .update(value).digest("hex");
+
+const signupFail = (res, message) =>
+  res.status(200).json({ status: "fail", message });
+
 const Signup = asyncHandler(async (req, res) => {
-  console.log("Signup request received");
-  console.log("Request body:", req.body);
+  const { fname, lname, password, email, gender, phone, otp, challenge } = req.body;
 
-  const { fname, lname, password, email, gender } = req.body;
-  const message = {};
-
-  if (!fname || !lname || !password || !email || !gender) {
-    console.log("Missing required fields");
-    return res.status(200).json({ status: "fail", message: "All fields are required" });
+  if (typeof phone !== "string" || !/^\+?[1-9]\d{7,14}$/.test(phone.trim())) {
+    return signupFail(res, { phone: "Enter the international WhatsApp number (e.g. 963... or 20...)" });
   }
 
-  if (fname.length < 3) message.fname = "First name must be at least 3 characters long";
-  if (lname.length < 3) message.lname = "Last name must be at least 3 characters long";
-  if (password.length < 6) message.password = "Password must be at least 6 characters long";
-  if (!["male", "female"].includes(gender)) message.gender = "Gender must be male or female";
-
-  console.log("Checking existing user...");
-
-  if (await User.findOne({ email })) message.email = "Email already in use";
-
-  if (Object.keys(message).length > 0) {
-    console.log("Validation errors:", message);
-    return res.status(200).json({ status: "fail", message });
-  }
-
-  console.log("Hashing password...");
-  const salt = await bcrypt.genSalt(10);
-  const hashedPassword = await bcrypt.hash(password, salt);
-
-  const user = new User({
-    email,
-    password: hashedPassword,
-    fname,
-    lname,
-    gender,
-    isVerified: true,
-    verificationCode: null,
-    image: gender === "female" ? DEFAULT_FEMALE_IMAGE : DEFAULT_MALE_IMAGE,
+  const normalizedPhone = phone.trim().replace(/^\+/, "");
+  const { error, value } = ValidateUserRegister({
+    fname, lname, password, email, gender,
   });
+
+  if (error) {
+    return signupFail(res, { [error.details[0].path[0]]: error.details[0].message });
+  }
+
+  if (value.fname.length < 3 || value.fname.length > 100 ||
+      value.lname.length < 3 || value.lname.length > 100) {
+    return signupFail(res, "First and last names must contain 3 to 100 characters");
+  }
+
+  if (!WHAPI_TOKEN || !process.env.JWT_SECRET_KEY) {
+    return signupFail(res, "OTP service is not configured");
+  }
+
+  if (await User.exists({ email: value.email })) {
+    return signupFail(res, { email: "Email already in use" });
+  }
+
+  if (await User.exists({ phone: normalizedPhone })) {
+    return signupFail(res, { phone: "Phone already in use" });
+  }
+
+  const signupHash = otpHash(JSON.stringify([
+    normalizedPhone, value.email, value.fname, value.lname, password, value.gender,
+  ]));
+  const now = new Date();
+
+  // First request (or resend): reserve one of three sends per rolling hour.
+  if (otp === undefined && challenge === undefined) {
+    const code = String(crypto.randomInt(100000, 1000000));
+    const newChallenge = crypto.randomBytes(32).toString("hex");
+    const expiresAt = new Date(now.getTime() + 5 * 60 * 1000);
+
+    try {
+      await CustomerSignupOtp.updateOne(
+        { _id: normalizedPhone },
+        { $setOnInsert: { sendTimes: [], purgeAt: new Date(now.getTime() + 86400000) } },
+        { upsert: true, setDefaultsOnInsert: false }
+      );
+    } catch (err) {
+      if (err.code !== 11000) throw err;
+    }
+
+    const reserved = await CustomerSignupOtp.findOneAndUpdate(
+      {
+        _id: normalizedPhone,
+        $or: [
+          { "sendTimes.2": { $exists: false } },
+          { "sendTimes.2": { $lte: new Date(now.getTime() - 60 * 60 * 1000) } },
+        ],
+      },
+      {
+        $push: { sendTimes: { $each: [now], $position: 0, $slice: 3 } },
+        $set: {
+          challenge: newChallenge,
+          signupHash,
+          codeHash: otpHash(`${newChallenge}:${code}`),
+          expiresAt,
+          attempts: 0,
+          purgeAt: new Date(now.getTime() + 86400000),
+        },
+      },
+      { new: true }
+    );
+
+    if (!reserved) {
+      return signupFail(res, "Maximum 3 OTP requests per phone per hour");
+    }
+
+    try {
+      const response = await fetch("https://gate.whapi.cloud/messages/text", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${WHAPI_TOKEN}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          to: normalizedPhone,
+          body: `أهلاً وسهلاً فيك بـ شام جو | Sham Go 🌿\n\nكود التحقق تبعك: ${code}\n\nلا تشاركه مع حدا.`,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      const data = await response.json();
+      if (!response.ok || data.sent !== true || data.error) {
+        throw new Error("Whapi rejected the request");
+      }
+    } catch (err) {
+      await CustomerSignupOtp.updateOne(
+        { _id: normalizedPhone, challenge: newChallenge },
+        { $unset: { challenge: 1, signupHash: 1, codeHash: 1, expiresAt: 1 } }
+      );
+      return signupFail(res, "Could not send WhatsApp OTP. Please try again.");
+    }
+
+    return res.status(200).json({
+      status: "otp_required",
+      data: { challenge: newChallenge, expiresIn: 300 },
+    });
+  }
+
+  // Second request: verify and consume the challenge once.
+  if (typeof challenge !== "string" || !/^[a-f0-9]{64}$/.test(challenge) ||
+      typeof otp !== "string" || !/^\d{6}$/.test(otp)) {
+    return signupFail(res, "Invalid verification code");
+  }
+
+  const filter = {
+    _id: normalizedPhone,
+    challenge,
+    signupHash,
+    expiresAt: { $gt: now },
+    attempts: { $lt: 5 },
+  };
+
+  const record = await CustomerSignupOtp.findOneAndUpdate(
+    filter, { $inc: { attempts: 1 } }, { new: true }
+  );
+
+  if (!record || record.codeHash !== otpHash(`${challenge}:${otp}`)) {
+    return signupFail(res, "Invalid or expired code, or too many attempts. Request a new code if needed.");
+  }
+
+  const hashedPassword = await bcrypt.hash(password, 10);
+
+  const consumed = await CustomerSignupOtp.findOneAndUpdate(
+    {
+      _id: normalizedPhone,
+      challenge,
+      signupHash,
+      codeHash: record.codeHash,
+      expiresAt: { $gt: new Date() },
+    },
+    { $unset: { challenge: 1, signupHash: 1, codeHash: 1, expiresAt: 1 } }
+  );
+
+  if (!consumed) {
+    return signupFail(res, "Code expired or already used. Request a new code.");
+  }
 
   let result;
   try {
-    result = await user.save();
+    result = await new User({
+      email: value.email,
+      password: hashedPassword,
+      fname: value.fname,
+      lname: value.lname,
+      gender: value.gender,
+      phone: normalizedPhone,
+      isVerified: true,
+      verificationCode: null,
+      image: value.gender === "female" ? DEFAULT_FEMALE_IMAGE : DEFAULT_MALE_IMAGE,
+    }).save();
   } catch (err) {
-    console.log("SAVE ERROR:", err);
-    return res.status(500).json({ error: err.message });
+    if (err.code === 11000) return signupFail(res, "Email or phone already in use");
+    return signupFail(res, "Could not create account. Request a new code and try again.");
   }
 
-  console.log("User created:", result._id);
-
-  const token = user.generateToken();
-
+  const token = result.generateToken();
   const { password: _, ...userData } = result._doc;
-
-  console.log("Signup success - email verification OTP disabled");
 
   return res.status(200).json({
     status: "success",
@@ -100,7 +243,6 @@ const verifyEmail = asyncHandler(async (req, res) => {
  */
 const login = asyncHandler(async (req, res) => {
   console.log("Login request received");
-  console.log("Request body:", req.body);
 
   const { email, password, auth_provider, google_token } = req.body;
   let foundUser = null;
@@ -250,7 +392,6 @@ const UserFcmToken = asyncHandler(async (req, res) => {
 
 const sendUserResetCode = asyncHandler(async (req, res) => {
   console.log("User reset password request received");
-  console.log("Request body:", req.body);
 
   const { email } = req.body;
 
@@ -274,7 +415,6 @@ const sendUserResetCode = asyncHandler(async (req, res) => {
 
   const resetCode = generateVerificationCode();
 
-  console.log("Generated reset code:", resetCode);
 
   user.resetPasswordCode = resetCode;
   user.resetPasswordExpire = new Date(Date.now() + 10 * 60 * 1000);
