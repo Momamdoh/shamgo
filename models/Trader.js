@@ -172,7 +172,7 @@ const TraderSchema = new Schema(
 
     lastShamCashTransactionId: {
       type: String,
-      default: null,
+      default: undefined,
     },
 
     lastShamCashPaymentAmount: {
