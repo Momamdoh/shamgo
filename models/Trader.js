@@ -113,6 +113,12 @@ const TraderSchema = new Schema(
       default: false,
     },
 
+    accountStatus: {
+      type: String,
+      enum: ["active", "suspended", "deleted"],
+      default: "active",
+    },
+
     // ===============================
     // MONTHLY SUBSCRIPTION (ShamCash)
     // ===============================

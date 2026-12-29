@@ -3,6 +3,9 @@ const bcrypt = require("bcrypt");
 const nodemailer = require("nodemailer");
 const admin = require("../config/firebase");
 const { User } = require("../models/User");
+
+const isAccountDisabled = (account) =>
+  account?.accountStatus === "suspended" || account?.accountStatus === "deleted";
 const {
   Trader,
   validateInputTrader,
@@ -360,6 +363,15 @@ const traderLogin =
           });
       }
 
+      // Administrative suspension is independent of verification and subscriptions.
+      if (isAccountDisabled(trader)) {
+        return res.status(200).json({
+          status: "fail",
+          code: "ACCOUNT_DISABLED",
+          message: { email: "الحساب موقوف أو محذوف من الإدارة، يرجى التواصل مع الدعم" },
+        });
+      }
+
       if (
         !trader.isVerified
       ) {
@@ -489,6 +501,14 @@ const updateTraderFcmToken =
           });
       }
 
+      if (isAccountDisabled(trader)) {
+        return res.status(403).json({
+          status: "fail",
+          code: "ACCOUNT_DISABLED",
+          message: "الحساب موقوف أو محذوف من الإدارة",
+        });
+      }
+
       trader.fcmToken =
         fcmToken;
 
@@ -526,6 +546,7 @@ const getPendingTradersForAdmin =
             "pending",
 
           isVerified: true,
+          accountStatus: { $nin: ["suspended", "deleted"] },
         })
           .select(
             "_id name address phone institutionName category nationalId email image adminApprovalStatus createdAt"
@@ -566,6 +587,10 @@ const approveTraderByAdmin =
             message:
               "التاجر غير موجود",
           });
+      }
+
+      if (isAccountDisabled(trader)) {
+        return res.status(409).json({ status: "fail", message: "الحساب موقوف أو محذوف من الإدارة" });
       }
 
       trader.adminApprovalStatus =
@@ -615,14 +640,22 @@ const rejectTraderByAdmin =
           });
       }
 
+      if (isAccountDisabled(trader) || trader.adminApprovalStatus !== "pending") {
+        return res.status(409).json({ status: "fail", message: "الحساب غير متاح للمراجعة" });
+      }
+
       const rejectedReason =
         reason ||
         "لم يتم قبول بيانات الحساب";
 
-      await Trader
-        .findByIdAndDelete(
-          traderId
-        );
+      const removed = await Trader.findOneAndDelete({
+        _id: traderId,
+        adminApprovalStatus: "pending",
+        accountStatus: { $nin: ["suspended", "deleted"] },
+      });
+      if (!removed) {
+        return res.status(409).json({ status: "fail", message: "تغيرت حالة الحساب، حدّث القائمة" });
+      }
 
       return res
         .status(200)

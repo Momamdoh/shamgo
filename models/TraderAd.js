@@ -147,6 +147,12 @@ const TraderAdSchema = new mongoose.Schema(
       default: true,
       index: true,
     },
+
+    adminStatus: {
+      type: String,
+      enum: ["active", "suspended", "deleted"],
+      default: "active",
+    },
   },
   {
     timestamps: true,

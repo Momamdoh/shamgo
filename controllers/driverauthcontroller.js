@@ -6,6 +6,9 @@ const bcrypt = require("bcrypt");
 const nodemailer = require("nodemailer");
 const jwt = require("jsonwebtoken");
 
+const isAccountDisabled = (account) =>
+  account?.accountStatus === "suspended" || account?.accountStatus === "deleted";
+
 const generateVerificationCode = () =>
   Math.floor(100000 + Math.random() * 900000);
 
@@ -204,6 +207,15 @@ const driverLogin = asyncHandler(async (req, res) => {
     });
   }
 
+  // Administrative suspension is independent of verification and subscriptions.
+  if (isAccountDisabled(foundDriver)) {
+    return res.status(200).json({
+      status: "fail",
+      code: "ACCOUNT_DISABLED",
+      message: { email: "الحساب موقوف أو محذوف من الإدارة، يرجى التواصل مع الدعم" },
+    });
+  }
+
   if (!foundDriver.isVerified) {
     return res.status(200).json({
       status: "fail",
@@ -285,6 +297,14 @@ const updateFcmToken = asyncHandler(async (req, res) => {
     return res.status(404).json({
       status: "fail",
       message: "السائق غير موجود",
+    });
+  }
+
+  if (isAccountDisabled(driver)) {
+    return res.status(403).json({
+      status: "fail",
+      code: "ACCOUNT_DISABLED",
+      message: "الحساب موقوف أو محذوف من الإدارة",
     });
   }
 
@@ -485,6 +505,10 @@ const approveDriverByAdmin = asyncHandler(async (req, res) => {
     });
   }
 
+  if (isAccountDisabled(driver)) {
+    return res.status(409).json({ status: "fail", message: "الحساب موقوف أو محذوف من الإدارة" });
+  }
+
   driver.adminApprovalStatus = "approved";
   driver.adminRejectedReason = null;
   driver.adminReviewedAt = new Date();
@@ -524,6 +548,10 @@ const rejectDriverByAdmin = asyncHandler(async (req, res) => {
     });
   }
 
+  if (isAccountDisabled(driver) || driver.adminApprovalStatus !== "pending") {
+    return res.status(409).json({ status: "fail", message: "الحساب غير متاح للمراجعة" });
+  }
+
   const rejectReason = reason || "لم يتم قبول بيانات الحساب";
 
   const transporter = nodemailer.createTransport({
@@ -541,7 +569,14 @@ const rejectDriverByAdmin = asyncHandler(async (req, res) => {
     text: `تم رفض حسابك كسائق في Shamgo. السبب: ${rejectReason}`,
   });
 
-  await Driver.findByIdAndDelete(driverId);
+  const removed = await Driver.findOneAndDelete({
+    _id: driverId,
+    adminApprovalStatus: "pending",
+    accountStatus: { $nin: ["suspended", "deleted"] },
+  });
+  if (!removed) {
+    return res.status(409).json({ status: "fail", message: "تغيرت حالة الحساب، حدّث القائمة" });
+  }
 
   return res.status(200).json({
     status: "success",
@@ -555,6 +590,7 @@ const getPendingDriversForAdmin = asyncHandler(async (req, res) => {
   const drivers = await Driver.find({
     adminApprovalStatus: "pending",
     isVerified: true,
+    accountStatus: { $nin: ["suspended", "deleted"] },
   })
     .select(
       "_id firstname lastname email phone image licenseImage licenseNumber nationalId carType carNumber vehicleCategory adminApprovalStatus createdAt"

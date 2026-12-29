@@ -1,4 +1,5 @@
 const asyncHandler = require("express-async-handler");
+const jwt = require("jsonwebtoken");
 const admin = require("../config/firebase");
 const { Trader } = require("../models/Trader");
 
@@ -10,6 +11,64 @@ const {
 } = require("../models/TraderAd");
 
 const { User } = require("../models/User");
+
+// Existing documents without these new fields remain available.
+const BLOCKED_STATES = ["suspended", "deleted"];
+const isAccountDisabled = (account) => BLOCKED_STATES.includes(account?.accountStatus);
+const isAdAdminDisabled = (ad) => BLOCKED_STATES.includes(ad?.adminStatus);
+const availableTraderFilter = () => ({ accountStatus: { $nin: BLOCKED_STATES } });
+const publicAdFilter = () => ({
+  isActive: true,
+  adminStatus: { $nin: BLOCKED_STATES },
+});
+
+// Apply account visibility before pagination so pages are never shortened
+// by discarding results after the query.
+const getAvailableTraderIds = () => Trader.distinct("_id", availableTraderFilter());
+
+async function authorizeAdMutation(req, res, traderId) {
+  const token = req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1] ||
+    req.headers.token;
+  if (!token) {
+    res.status(401).json({ status: "fail", message: "يجب تسجيل الدخول أولاً" });
+    return null;
+  }
+  let claims;
+  try {
+    claims = jwt.verify(token, process.env.JWT_SECRET_KEY, { algorithms: ["HS256"] });
+  } catch (_) {
+    res.status(401).json({ status: "fail", message: "جلسة تسجيل الدخول غير صالحة" });
+    return null;
+  }
+  if (claims?.role !== "trader" ||
+      !/^[a-f0-9]{24}$/i.test(claims?.id || "") ||
+      String(claims.id) !== String(traderId || "")) {
+    res.status(403).json({ status: "fail", message: "غير مسموح لك بإدارة إعلانات تاجر آخر" });
+    return null;
+  }
+  const trader = await Trader.findById(claims.id);
+  if (!trader) {
+    res.status(404).json({ status: "fail", message: "التاجر غير موجود" });
+    return null;
+  }
+  if (isAccountDisabled(trader)) {
+    res.status(403).json({
+      status: "fail",
+      code: "ACCOUNT_DISABLED",
+      message: "الحساب موقوف أو محذوف من الإدارة",
+    });
+    return null;
+  }
+  return trader;
+}
+
+function denyAdminDisabledAd(res) {
+  return res.status(403).json({
+    status: "fail",
+    code: "AD_ADMIN_DISABLED",
+    message: "الإعلان موقوف أو محذوف من الإدارة",
+  });
+}
 
 // ===============================
 // Pagination Helper
@@ -105,14 +164,8 @@ const createTraderAd = asyncHandler(async (req, res) => {
   // ===============================
   // Trader
   // ===============================
-  const trader = await Trader.findById(traderId);
-
-  if (!trader) {
-    return res.status(404).json({
-      status: "fail",
-      message: "التاجر غير موجود",
-    });
-  }
+  const trader = await authorizeAdMutation(req, res, traderId);
+  if (!trader) return;
 
   // Subscription must be active at the time a new ad is created.
   const subscriptionExpiresAt = trader.subscriptionExpiresAt
@@ -227,6 +280,7 @@ const createTraderAd = asyncHandler(async (req, res) => {
   // ===============================
   try {
     const users = await User.find({
+      accountStatus: { $nin: BLOCKED_STATES },
       fcmToken: {
         $exists: true,
         $nin: [null, ""],
@@ -305,15 +359,18 @@ const getTraderAds = asyncHandler(async (req, res) => {
 
   const { limit, skip } = getPagination(req.query);
 
-  const trader = await Trader.findById(traderId).select("_id");
+  const trader = await Trader.findById(traderId).select("_id accountStatus");
 
   if (!trader) {
     return res.status(404).json([]);
   }
+  if (isAccountDisabled(trader)) {
+    return res.status(200).json([]);
+  }
 
   const ads = await TraderAd.find({
     trader: traderId,
-    isActive: true,
+    ...publicAdFilter(),
   })
     .sort({
       createdAt: -1,
@@ -349,7 +406,8 @@ const getAdsByCategory = asyncHandler(async (req, res) => {
 
   const filter = {
     category,
-    isActive: true,
+    ...publicAdFilter(),
+    trader: { $in: await getAvailableTraderIds() },
   };
 
   // ===============================
@@ -384,11 +442,15 @@ const getAdsByCategory = asyncHandler(async (req, res) => {
 const getSingleTraderAd = asyncHandler(async (req, res) => {
   const { adId } = req.params;
 
-  const ad = await TraderAd.findById(adId)
-   .populate("trader", "name phone email institutionName image")
+  const ad = await TraderAd.findOne({ _id: adId, ...publicAdFilter() })
+    .populate({
+      path: "trader",
+      match: availableTraderFilter(),
+      select: "name phone email institutionName image",
+    })
     .lean();
 
-  if (!ad) {
+  if (!ad || !ad.trader) {
     return res.status(404).json({
       status: "fail",
       message: "الإعلان غير موجود",
@@ -470,14 +532,8 @@ const updateTraderAd = asyncHandler(async (req, res) => {
     });
   }
 
-  const trader = await Trader.findById(traderId).select("_id category");
-
-  if (!trader) {
-    return res.status(404).json({
-      status: "fail",
-      message: "التاجر غير موجود",
-    });
-  }
+  const trader = await authorizeAdMutation(req, res, traderId);
+  if (!trader) return;
 
   if (trader.category && trader.category !== category) {
     return res.status(403).json({
@@ -500,6 +556,10 @@ const updateTraderAd = asyncHandler(async (req, res) => {
       status: "fail",
       message: "غير مسموح لك بتعديل هذا الإعلان",
     });
+  }
+
+  if (isAdAdminDisabled(ad)) {
+    return denyAdminDisabledAd(res);
   }
 
   // ===============================
@@ -572,14 +632,8 @@ const deleteTraderAd = asyncHandler(async (req, res) => {
     });
   }
 
-  const trader = await Trader.findById(traderId).select("_id");
-
-  if (!trader) {
-    return res.status(404).json({
-      status: "fail",
-      message: "التاجر غير موجود",
-    });
-  }
+  const trader = await authorizeAdMutation(req, res, traderId);
+  if (!trader) return;
 
   const ad = await TraderAd.findById(adId);
 
@@ -597,7 +651,23 @@ const deleteTraderAd = asyncHandler(async (req, res) => {
     });
   }
 
-  await TraderAd.findByIdAndDelete(adId);
+  if (isAdAdminDisabled(ad)) {
+    return denyAdminDisabledAd(res);
+  }
+
+  // Preserve the existing trader-delete behavior, while preventing a race
+  // with an administrative suspension or soft deletion.
+  const removed = await TraderAd.findOneAndDelete({
+    _id: adId,
+    trader: trader._id,
+    adminStatus: { $nin: BLOCKED_STATES },
+  });
+  if (!removed) {
+    return res.status(409).json({
+      status: "fail",
+      message: "تغيرت حالة الإعلان، يرجى تحديث القائمة",
+    });
+  }
 
   return res.status(200).json({
     status: "success",
@@ -624,7 +694,8 @@ const searchTraderAds = asyncHandler(async (req, res) => {
   const sort = req.query.sort ? req.query.sort.toString() : "none";
 
   const filter = {
-    isActive: true,
+    ...publicAdFilter(),
+    trader: { $in: await getAvailableTraderIds() },
   };
 
   // ===============================
@@ -801,6 +872,7 @@ const createTraderMonthlyPaymentIntent = async (req, res) => {
     if (!requireTrader(req, res, traderId) || !requirePaymentConfig(res)) return;
     const trader = await Trader.findById(traderId);
     if (!trader) return res.status(404).json({ success: false, message: 'Trader not found' });
+    if (isAccountDisabled(trader)) return res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', message: 'Trader account is disabled' });
     // Fixed subscription price configured on the server (not supplied by the client).
     const amountDue = TRADER_MONTHLY_PAYMENT_AMOUNT;
 
@@ -894,6 +966,7 @@ const activateTraderSubscription = async (req, res) => {
     if (!requireTrader(req, res, traderId) || !requirePaymentConfig(res)) return;
     const trader = await Trader.findById(traderId);
     if (!trader) return res.status(404).json({ success: false, message: 'Trader not found' });
+    if (isAccountDisabled(trader)) return res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', message: 'Trader account is disabled' });
     // Fixed subscription price configured on the server (not supplied by the client).
     const amountDue = TRADER_MONTHLY_PAYMENT_AMOUNT;
     const number = trader.subscriptionInvoiceNumber;
@@ -981,6 +1054,7 @@ const checkTraderSubscription = async (req, res) => {
     if (!requireTrader(req, res, traderId)) return;
     const trader = await Trader.findById(traderId);
     if (!trader) return res.status(404).json({ success: false, message: 'Trader not found' });
+    if (isAccountDisabled(trader)) return res.status(403).json({ success: false, code: 'ACCOUNT_DISABLED', message: 'Trader account is disabled' });
     const active = trader.isSubscriptionActive === true && !!trader.subscriptionExpiresAt && trader.subscriptionExpiresAt > new Date();
     if (!active && trader.isSubscriptionActive) {
       await Trader.updateOne({ _id: trader._id, isSubscriptionActive: true }, { $set: { isSubscriptionActive: false, monthlyPaymentRequired: true } });

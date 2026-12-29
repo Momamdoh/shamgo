@@ -4,6 +4,9 @@ const bcrypt = require("bcrypt");
 const nodemailer = require("nodemailer");
 const { OAuth2Client } = require("google-auth-library");
 
+const isAccountDisabled = (account) =>
+  account?.accountStatus === "suspended" || account?.accountStatus === "deleted";
+
 const client = new OAuth2Client(
   "505734929718-9hta8itmql8osatj6stgf55duncqt3oq.apps.googleusercontent.com"
 );
@@ -330,6 +333,15 @@ const login = asyncHandler(async (req, res) => {
     return res.status(500).json({ status: "fail", message: "User not found" });
   }
 
+  // Administrative suspension is independent of verification and subscriptions.
+  if (isAccountDisabled(foundUser)) {
+    return res.status(200).json({
+      status: "fail",
+      code: "ACCOUNT_DISABLED",
+      message: { email: "الحساب موقوف أو محذوف من الإدارة، يرجى التواصل مع الدعم" },
+    });
+  }
+
   foundUser.isOnline = true;
   await foundUser.save();
 
@@ -369,6 +381,14 @@ const UserFcmToken = asyncHandler(async (req, res) => {
     return res.status(404).json({
       status: "fail",
       message: "User not found",
+    });
+  }
+
+  if (isAccountDisabled(user)) {
+    return res.status(403).json({
+      status: "fail",
+      code: "ACCOUNT_DISABLED",
+      message: "الحساب موقوف أو محذوف من الإدارة",
     });
   }
 

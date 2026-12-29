@@ -115,6 +115,12 @@ const DriverSchema = new Schema(
       default: false,
     },
 
+    accountStatus: {
+      type: String,
+      enum: ["active", "suspended", "deleted"],
+      default: "active",
+    },
+
     // =========================
     // MONTHLY SUBSCRIPTION
     // =========================
@@ -174,6 +180,7 @@ const DriverSchema = new Schema(
     lastShamCashTransactionId: {
       type: String,
       default: null,
+      trim: true,
     },
 
     lastShamCashPaymentAmount: {

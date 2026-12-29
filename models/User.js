@@ -87,6 +87,11 @@ const UserSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    accountStatus: {
+      type: String,
+      enum: ["active", "suspended", "deleted"],
+      default: "active",
+    },
     location: {
       type: {
         type: String,
