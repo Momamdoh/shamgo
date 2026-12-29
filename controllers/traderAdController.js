@@ -746,22 +746,61 @@ const searchTraderAds = asyncHandler(async (req, res) => {
   // Search
   // ===============================
   if (query && req.query.assistant === "1") {
-    const normalize = (v) => v.toLowerCase().replace(/[أإآ]/g, "ا")
-      .replace(/ة/g, "ه").replace(/ى/g, "ي").replace(/[\u064B-\u065F\u0670\u0640]/g, "");
+    // Arabic colloquial spelling, singular/plural and catalog synonyms.
+    // Match on the server before sorting/pagination, never on a loaded page.
+    const normalize = (v) => String(v).toLowerCase()
+      .replace(/[أإآٱ]/g, "ا").replace(/[ئىي]/g, "ي")
+      .replace(/ة/g, "ه").replace(/[\u064B-\u065F\u0670\u0640]/g, "");
     const aliases = [
-      ["حقيبة", "حقائب", "شنطة", "شنط", "حقيبه", "شنطه", "bag", "bags", "handbag", "handbags"],
-      ["حذاء", "احذية", "جزمة", "جزم", "shoe", "shoes"],
-      ["اسود", "سوداء", "سود", "black"], ["ابيض", "بيضاء", "white"],
+      ["حقيبة", "حقائب", "حقايب", "حقيبات", "شنطة", "شنط", "شنطات", "جنطة", "جناط", "جنطات", "bag", "bags", "handbag", "handbags", "purse", "purses"],
+      ["حذاء", "أحذية", "احذيه", "جزمة", "جزم", "كندرة", "كنادر", "shoe", "shoes"],
+      ["فستان", "فساتين", "dress", "dresses"],
+      ["قميص", "قمصان", "shirt", "shirts"],
+      ["بنطلون", "بناطيل", "pants", "trousers"],
+      ["أسود", "سوداء", "سود", "black"],
+      ["أبيض", "بيضاء", "بيض", "white"],
     ];
+    const ignored = new Set(["انا", "بدي", "بدنا", "عايز", "عاوز",
+      "اريد", "ممكن", "لو", "سمحت", "عندكم", "عندك", "شو", "في",
+      "ارخص", "الارخص", "اغلي", "الاغلي", "الاقل", "اقل", "اعلي",
+      "الاعلي", "سعر", "السعر", "من", "فضلك", "the", "a", "an",
+      "cheapest", "lowest", "highest", "expensive", "most", "price"]);
     const escape = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = (v) => [...normalize(v)].map(c => ({ا:"[اأإآ]", ه:"[هة]", ي:"[يى]"}[c] || escape(c))).join("");
-    const words = [...new Set(query.trim().split(/\s+/))].slice(0, 12);
-    filter.$and = await Promise.all(words.map(async word => {
-      const w = normalize(word);
-      const group = aliases.find(g => g.some(a => normalize(a) === w));
-      const regex = new RegExp((group || [word]).map(pattern).join("|"), "i");
-      const traders = await Trader.distinct("_id", { ...availableTraderFilter(), $or: [{name:regex},{institutionName:regex}] });
-      return { $or: [{title:regex},{description:regex},{category:regex},{makeupType:regex},{colors:regex},{sizes:regex},{trader:{$in:traders}}] };
+    const pattern = (v) => [...normalize(v)].map(c =>
+      ({ا:"[اأإآٱ]", ه:"[هة]", ي:"[يىئ]"}[c] || escape(c))
+    ).join("[\\u064B-\\u065F\\u0670\\u0640]*");
+    const groups = new Map();
+    for (const word of normalize(query).split(/[\s،؛؟.!?,:;]+/u).filter(Boolean)) {
+      const bare = word.replace(/^ال(?=.{2,})/u, "");
+      if (ignored.has(word) || ignored.has(bare)) continue;
+      const group = aliases.find(g => g.some(a => normalize(a) === word || normalize(a) === bare));
+      const variants = group || [word];
+      groups.set(group ? normalize(group[0]) : word, variants);
+    }
+
+    // Do not let an unrecognized/empty term become an unrestricted ranked search.
+    if (!groups.size || groups.size > 12 || query.length > 250) {
+      return res.status(200).json({ status: "success", page, limit, count: 0, hasMore: false, ads: [] });
+    }
+    filter.$and = await Promise.all([...groups.values()].map(async variants => {
+      const regex = new RegExp(variants.map(pattern).join("|"), "iu");
+      // Known product nouns must identify the actual listing, not the shop.
+      // For example a jewelry ad at a bag shop is not a bag.
+      if (aliases.slice(0, 5).includes(variants)) {
+        return { title: regex };
+      }
+      if (aliases.slice(5).includes(variants)) {
+        return { $or: [{ title: regex }, { description: regex }, { colors: regex }] };
+      }
+      const traders = await Trader.distinct("_id", {
+        ...availableTraderFilter(),
+        $or: [{ name: regex }, { institutionName: regex }],
+      });
+      return { $or: [
+        { title: regex }, { description: regex }, { category: regex },
+        { makeupType: regex }, { colors: regex }, { sizes: regex },
+        { trader: { $in: traders } },
+      ] };
     }));
   } else if (query) {
     const regex = new RegExp(query, "i");
