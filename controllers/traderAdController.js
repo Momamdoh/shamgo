@@ -240,7 +240,7 @@ const createTraderAd = asyncHandler(async (req, res) => {
         notification: {
           title: "إعلان جديد",
 
-          body: `${title} - ${price} جنيه`,
+         body: `${title} - ${price} ليرة`,
         },
 
         data: {
