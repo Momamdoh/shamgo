@@ -745,7 +745,25 @@ const searchTraderAds = asyncHandler(async (req, res) => {
   // ===============================
   // Search
   // ===============================
-  if (query) {
+  if (query && req.query.assistant === "1") {
+    const normalize = (v) => v.toLowerCase().replace(/[أإآ]/g, "ا")
+      .replace(/ة/g, "ه").replace(/ى/g, "ي").replace(/[\u064B-\u065F\u0670\u0640]/g, "");
+    const aliases = [
+      ["حقيبة", "حقائب", "شنطة", "شنط", "حقيبه", "شنطه", "bag", "bags", "handbag", "handbags"],
+      ["حذاء", "احذية", "جزمة", "جزم", "shoe", "shoes"],
+      ["اسود", "سوداء", "سود", "black"], ["ابيض", "بيضاء", "white"],
+    ];
+    const escape = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = (v) => [...normalize(v)].map(c => ({ا:"[اأإآ]", ه:"[هة]", ي:"[يى]"}[c] || escape(c))).join("");
+    const words = [...new Set(query.trim().split(/\s+/))].slice(0, 12);
+    filter.$and = await Promise.all(words.map(async word => {
+      const w = normalize(word);
+      const group = aliases.find(g => g.some(a => normalize(a) === w));
+      const regex = new RegExp((group || [word]).map(pattern).join("|"), "i");
+      const traders = await Trader.distinct("_id", { ...availableTraderFilter(), $or: [{name:regex},{institutionName:regex}] });
+      return { $or: [{title:regex},{description:regex},{category:regex},{makeupType:regex},{colors:regex},{sizes:regex},{trader:{$in:traders}}] };
+    }));
+  } else if (query) {
     const regex = new RegExp(query, "i");
 
     filter.$or = [
