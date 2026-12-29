@@ -126,16 +126,28 @@ router.post('/voice', async (req, res) => {
     const response = await axios.post(
       `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(TTS_MODEL)}:generateContent`,
       payload,
-      { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, timeout: 90000 },
+      { headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, timeout: 16000 },
     );
     const candidate = response.data?.candidates?.[0];
     const parts = candidate?.content?.parts ?? [];
-    const audio = parts.find(p => p.inlineData?.data || p.inline_data?.data);
-    const inline = audio?.inlineData || audio?.inline_data;
-    if (!inline?.data) throw new Error('Gemini did not return audio');
-    const pcm = Buffer.from(inline.data, 'base64');
-    if (!pcm.length || pcm.length % 2) throw new Error('Invalid Gemini PCM');
-    return { wav: pcm16ToWav(pcm), complete: candidate?.finishReason === 'STOP' };
+    if (candidate?.finishReason && candidate.finishReason !== 'STOP') {
+      throw Object.assign(new Error('Incomplete Gemini audio'), { code: 'INCOMPLETE_AUDIO' });
+    }
+    const chunks = parts.map(p => p.inlineData || p.inline_data)
+      .filter(p => typeof p?.data === 'string' && p.data.length);
+    if (!chunks.length) {
+      throw Object.assign(new Error('Gemini did not return audio'), { code: 'EMPTY_AUDIO' });
+    }
+    const pcm = Buffer.concat(chunks.map(p => Buffer.from(p.data, 'base64')));
+    if (!pcm.length || pcm.length % 2) {
+      throw Object.assign(new Error('Invalid Gemini PCM'), { code: 'INVALID_AUDIO' });
+    }
+    const mime = chunks[0].mimeType || chunks[0].mime_type || '';
+    const rate = Number(/(?:^|;)\s*rate=(\d+)/i.exec(mime)?.[1] || 24000);
+    if (!Number.isInteger(rate) || rate < 8000 || rate > 48000) {
+      throw Object.assign(new Error('Invalid Gemini sample rate'), { code: 'INVALID_AUDIO' });
+    }
+    return { wav: pcm16ToWav(pcm, rate), complete: candidate?.finishReason === 'STOP' };
   }
 
   try {
@@ -163,8 +175,29 @@ router.post('/voice', async (req, res) => {
     if (cacheKey && result.complete) putVoiceCache(cacheKey, result.wav);
     return sendVoiceWav(res, result.wav, 'MISS', start);
   } catch (error) {
-    console.error('Gemini TTS:', error.response?.status || error.message);
-    return res.status(502).json({ error: 'Voice generation failed' });
+    const upstream = Number(error.response?.status || 0);
+    const providerStatus = error.response?.data?.error?.status;
+    const timeout = error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT';
+    // Log status/code only: do not expose the API key, customer text or Axios config.
+    console.error('Gemini TTS:', {
+      upstreamStatus: upstream || null,
+      providerStatus: typeof providerStatus === 'string' ? providerStatus : null,
+      code: error.code || 'VOICE_FAILED',
+    });
+    res.set('Cache-Control', 'no-store');
+    if (upstream === 429) {
+      const raw = Number(error.response?.headers?.['retry-after']);
+      const wait = Number.isFinite(raw) && raw > 0 ? Math.min(600, Math.ceil(raw)) : 60;
+      res.set('Retry-After', String(wait));
+      return res.status(429).json({ error: 'Voice rate limited', code: 'VOICE_RATE_LIMIT' });
+    }
+    if (timeout || upstream === 408 || upstream >= 500) {
+      return res.status(503).json({ error: 'Voice temporarily unavailable', code: 'VOICE_UNAVAILABLE' });
+    }
+    return res.status(502).json({
+      error: 'Voice generation failed',
+      code: upstream === 401 || upstream === 403 ? 'VOICE_CONFIGURATION' : 'VOICE_FAILED',
+    });
   }
 });
 
