@@ -768,7 +768,7 @@ const searchTraderAds = asyncHandler(async (req, res) => {
     const escape = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pattern = (v) => [...normalize(v)].map(c =>
       ({ا:"[اأإآٱ]", ه:"[هة]", ي:"[يىئ]"}[c] || escape(c))
-    ).join("[\\u064B-\\u065F\\u0670\\u0640]*");
+    ).join("[\u064B-\u065F\u0670\u0640]*");
     const groups = new Map();
     for (const word of normalize(query).split(/[\s،؛؟.!?,:;]+/u).filter(Boolean)) {
       const bare = word.replace(/^ال(?=.{2,})/u, "");
@@ -783,7 +783,7 @@ const searchTraderAds = asyncHandler(async (req, res) => {
       return res.status(200).json({ status: "success", page, limit, count: 0, hasMore: false, ads: [] });
     }
     filter.$and = await Promise.all([...groups.values()].map(async variants => {
-      const regex = new RegExp(variants.map(pattern).join("|"), "iu");
+      const regex = new RegExp(variants.map(pattern).join("|"), "i");
       // Known product nouns must identify the actual listing, not the shop.
       // For example a jewelry ad at a bag shop is not a bag.
       if (aliases.slice(0, 5).includes(variants)) {
