@@ -19,7 +19,7 @@ const sections = new Map([
     "users",
     {
       model: User,
-      fields: "fname lname email phone image isVerified isOnline createdAt",
+      fields: "fname lname email phone gender image isVerified isOnline isAdmin accountStatus createdAt",
     },
   ],
   [
@@ -27,7 +27,7 @@ const sections = new Map([
     {
       model: Driver,
       fields:
-        "firstname lastname email phone image vehicleCategory carType carNumber adminApprovalStatus isOnline isVerified createdAt",
+        "firstname lastname email phone image vehicleCategory carType carNumber adminApprovalStatus isOnline isVerified accountStatus createdAt",
     },
   ],
   [
@@ -35,7 +35,7 @@ const sections = new Map([
     {
       model: Trader,
       fields:
-        "name institutionName email phone image category adminApprovalStatus isVerified isOnline createdAt",
+        "name institutionName address email phone image category adminApprovalStatus isVerified isOnline accountStatus createdAt",
     },
   ],
   [
@@ -50,7 +50,7 @@ const sections = new Map([
     "products",
     {
       model: TraderAd,
-      fields: "title category price image isActive trader createdAt",
+      fields: "title description adType category price image isActive adminStatus trader createdAt",
     },
   ],
   ["wallets", { model: Wallet, fields: "user balance currency createdAt" }],
@@ -197,6 +197,7 @@ const registrationReviewAllowed = async (req, res, next) => {
 const pendingRegistrationFilter = {
   adminApprovalStatus: "pending",
   isVerified: true,
+  accountStatus: { $nin: ["suspended", "deleted"] },
 };
 router.get(
   "/registration-review/pending",
@@ -396,6 +397,120 @@ const owner = (req, res, next) =>
   req.adminActor.role === "owner"
     ? next()
     : res.status(403).json({ status: "fail", message: "Permission denied" });
+
+// Owner-only management of regular accounts and ads.
+// "deleted" is a soft-delete: retain references in trips, orders and audits.
+const managedSections = new Map([
+  ["users", { model: User, fields: ["fname", "lname", "email", "phone", "gender"] }],
+  ["drivers", { model: Driver, fields: ["firstname", "lastname", "email", "phone", "vehicleCategory", "carType", "carNumber"] }],
+  ["traders", { model: Trader, fields: ["name", "institutionName", "address", "email", "phone"] }],
+  ["products", { model: TraderAd, fields: ["title", "description", "price", "adType"] }],
+]);
+
+function getManagedTarget(req, res) {
+  const config = managedSections.get(req.params.section);
+  if (!config || !/^[a-f0-9]{24}$/i.test(req.params.id || "")) {
+    res.status(400).json({ status: "fail", message: "Invalid record" });
+    return null;
+  }
+  const filter = { _id: req.params.id };
+  if (config.model === User) {
+    // Employees, owner and the acting administrator are managed elsewhere.
+    if (req.params.id === req.adminActor.id) {
+      res.status(403).json({ status: "fail", message: "Administrator account is protected" });
+      return null;
+    }
+    filter.isAdmin = { $ne: true };
+    filter.email = { $ne: "admin@gmail.com" };
+  }
+  return { ...config, filter };
+}
+
+function managementError(error, res, next) {
+  if (error.code === 11000) {
+    return res.status(409).json({ status: "fail", message: "Email or phone already exists" });
+  }
+  if (error.name === "ValidationError" || error.name === "CastError") {
+    return res.status(400).json({ status: "fail", message: "Invalid record data" });
+  }
+  return next(error);
+}
+
+router.patch("/manage/:section/:id", owner, async (req, res, next) => {
+  try {
+    const target = getManagedTarget(req, res);
+    if (!target) return;
+    const body = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body) ||
+        !Object.keys(body).length ||
+        Object.keys(body).some((key) => !target.fields.includes(key))) {
+      return res.status(400).json({ status: "fail", message: "Invalid editable fields" });
+    }
+    const update = {};
+    for (const [key, value] of Object.entries(body)) {
+      if (key === "price") {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+          return res.status(400).json({ status: "fail", message: "Invalid price" });
+        update[key] = value;
+      } else {
+        if (typeof value !== "string" || (!value.trim() && !(target.model === User && key === "phone")) || value.length > 2000)
+          return res.status(400).json({ status: "fail", message: "Invalid text field" });
+        const clean = value.trim();
+        if (key === "email" && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean) || clean.toLowerCase() === "admin@gmail.com"))
+          return res.status(400).json({ status: "fail", message: "Invalid or protected email" });
+        // Remove an optional blank user phone instead of storing duplicate empty strings.
+        if (key === "phone" && target.model === User && !clean) continue;
+        update[key] = clean;
+      }
+    }
+    const stateField = target.model === TraderAd ? "adminStatus" : "accountStatus";
+    target.filter[stateField] = { $ne: "deleted" };
+    const updateDoc = {};
+    if (Object.keys(update).length) updateDoc.$set = update;
+    if (target.model === User && Object.prototype.hasOwnProperty.call(body, "phone") && !body.phone.trim())
+      updateDoc.$unset = { phone: 1 };
+    const updated = await target.model.findOneAndUpdate(
+      target.filter, updateDoc, { new: true, runValidators: true, strict: "throw" }
+    ).select("_id").lean();
+    if (!updated) return res.status(404).json({ status: "fail", message: "Record not found or protected" });
+    return res.json({ status: "success", message: "Record updated" });
+  } catch (error) {
+    return managementError(error, res, next);
+  }
+});
+
+async function changeManagedStatus(req, res, next, deleted = false) {
+  try {
+    const target = getManagedTarget(req, res);
+    if (!target) return;
+    const status = deleted ? "deleted" : req.body?.status;
+    if (!["active", "suspended", "deleted"].includes(status) || (!deleted && status === "deleted"))
+      return res.status(400).json({ status: "fail", message: "Invalid account status" });
+    const ad = target.model === TraderAd;
+    const field = ad ? "adminStatus" : "accountStatus";
+    // Fail explicitly if schema setup has not been deployed.
+    if (!target.model.schema.path(field))
+      return res.status(503).json({ status: "fail", message: "Account status schema is not configured" });
+    const update = { [field]: status };
+    if (ad) update.isActive = status === "active";
+    if (!ad && status !== "active") update.isOnline = false;
+    const updated = await target.model.findOneAndUpdate(
+      target.filter, { $set: update }, { new: true, runValidators: true, strict: "throw" }
+    ).select("_id").lean();
+    if (!updated) return res.status(404).json({ status: "fail", message: "Record not found or protected" });
+    return res.json({ status: "success", message: "Status updated", accountStatus: status });
+  } catch (error) {
+    return managementError(error, res, next);
+  }
+}
+
+router.patch("/manage/:section/:id/status", owner, (req, res, next) =>
+  changeManagedStatus(req, res, next, false)
+);
+router.delete("/manage/:section/:id", owner, (req, res, next) =>
+  changeManagedStatus(req, res, next, true)
+);
+
 const staffFields = "_id fname lname email gender adminRole adminEnabled";
 router.get(
   "/team",
@@ -853,12 +968,13 @@ async function readRecords(req, res, next) {
       queryRecords(section, filter, page, limit),
       section.model.countDocuments(filter),
     ]);
-    // Total ads for every trader on the current page (active and inactive).
+    // Active and inactive ads for each trader, excluding soft-deleted ads.
     if (req.params.section === "traders" && records.length > 0) {
       const counts = await TraderAd.aggregate([
         {
           $match: {
             trader: { $in: records.map((record) => record._id) },
+            adminStatus: { $ne: "deleted" },
           },
         },
         {
