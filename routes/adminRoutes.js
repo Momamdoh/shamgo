@@ -853,6 +853,30 @@ async function readRecords(req, res, next) {
       queryRecords(section, filter, page, limit),
       section.model.countDocuments(filter),
     ]);
+    // Total ads for every trader on the current page (active and inactive).
+    if (req.params.section === "traders" && records.length > 0) {
+      const counts = await TraderAd.aggregate([
+        {
+          $match: {
+            trader: { $in: records.map((record) => record._id) },
+          },
+        },
+        {
+          $group: {
+            _id: "$trader",
+            count: { $sum: 1 },
+          },
+        },
+      ]);
+
+      const countsMap = new Map(
+        counts.map((item) => [String(item._id), item.count]),
+      );
+
+      records.forEach((trader) => {
+        trader.adsCount = countsMap.get(String(trader._id)) ?? 0;
+      });
+    }
     res.json({
       status: "success",
       records,
